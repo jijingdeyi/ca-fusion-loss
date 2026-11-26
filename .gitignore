@@ -10,6 +10,9 @@ logs/
 # Unpublished manuscript, exploratory figures, Overleaf assets
 supp/
 
+# Paper source, figures, and bibliography in one folder
+manuscript/
+
 # User-provided datasets
 data/**
 !data/README.md
