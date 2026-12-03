@@ -12,6 +12,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from metafusion_net import FusionNet, _weights_init
+from reconet import Fuser
 from Ufuser import Ufuser
 from config import TEST_PATH
 from dataset import Hinet_Dataset, val_transform
@@ -25,32 +26,42 @@ def infer_backbone(state: dict) -> str:
     keys = list(state.keys())
     if any(k.startswith("V_en_") or k.startswith("I_en_") for k in keys):
         return "ufuser"
+    if any(k.startswith("fuser.") for k in keys):
+        return "reconet"
     return "metafusion"
 
 
+def load_reconet(state: dict, device: torch.device) -> torch.nn.Module:
+    class ReCoNetInfer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fuser = Fuser()
+
+        def forward(self, ir: torch.Tensor, vi: torch.Tensor) -> torch.Tensor:
+            return self.fuser(torch.cat([ir, vi], dim=1))
+
+    model = ReCoNetInfer().to(device)
+    model.load_state_dict(state, strict=True)
+    return model
+
+
 def load_metafusion(state: dict, device: torch.device) -> torch.nn.Module:
-    class MetaFusionInferModel(nn.Module):
+    """Fused-image head used by the paper: the last convolution has one output channel."""
+
+    class MetaFusionImage(nn.Module):
         def __init__(self):
             super().__init__()
             self.fusion = FusionNet(block_num=3, feature_out=False)
+            self.fusion.block2[10] = nn.Conv2d(64, 1, kernel_size=1, stride=1, padding=0)
             self.fusion.apply(_weights_init)
 
         def forward(self, ir: torch.Tensor, vi: torch.Tensor) -> torch.Tensor:
             x = torch.cat([ir, vi, torch.abs(ir - vi), torch.max(ir, vi)], dim=1)
-            _, weights = self.fusion(x)  # [B,2,H,W]
-            weights = torch.softmax(weights, dim=1)
-            fused = weights[:, 0:1, :, :] * ir + weights[:, 1:2, :, :] * vi
-            return fused.clamp(0.0, 1.0)
+            _features, fused = self.fusion(x)
+            return fused
 
-    model = MetaFusionInferModel().to(device)
-    try:
-        model.load_state_dict(state, strict=True)
-    except RuntimeError:
-        if any(k.startswith("fusion.") for k in state.keys()):
-            trimmed = {k[len("fusion."):]: v for k, v in state.items() if k.startswith("fusion.")}
-            model.fusion.load_state_dict(trimmed, strict=True)
-        else:
-            model.fusion.load_state_dict(state, strict=True)
+    model = MetaFusionImage().to(device)
+    model.load_state_dict(state, strict=True)
     return model
 
 
@@ -65,6 +76,8 @@ def load_model(checkpoint_path: str, device: torch.device, backbone: str = "auto
     if backbone == "ufuser":
         model = Ufuser().to(device)
         model.load_state_dict(state, strict=True)
+    elif backbone == "reconet":
+        model = load_reconet(state, device)
     elif backbone == "metafusion":
         model = load_metafusion(state, device)
     else:
@@ -110,12 +123,11 @@ def _pad_hw_to_multiple(x: torch.Tensor, mult: int = 8) -> tuple[torch.Tensor, i
     return x, h, w
 
 
-def fuse_batch(model, image_ir, image_vis, device: torch.device, ufuser_call="named"):
-    """Fuse one batch. Input is visible Y plus infrared; chroma is copied from visible.
+def fuse_batch(model, image_ir, image_vis, device: torch.device):
+    """Fuse one batch. The network sees infrared and visible Y; chroma is copied from visible.
 
     Grayscale visible images, small IR/VIS size mismatches, and sizes that are
-    not multiples of 8 are handled here. `ufuser_call="named"` calls
-    `model(IR, VIS_Y)` (paper tables). `ufuser_call="paper"` swaps the arguments.
+    not multiples of 8 are handled here. The call is model(IR, VIS_Y).
     """
     image_vis = image_vis.to(device)
     image_ir = image_ir.to(device)
@@ -132,11 +144,7 @@ def fuse_batch(model, image_ir, image_vis, device: torch.device, ufuser_call="na
     image_vis_ycrcb, _, _ = _pad_hw_to_multiple(image_vis_ycrcb, 8)
 
     with torch.no_grad():
-        use_paper = ufuser_call == "paper" and isinstance(model, Ufuser)
-        if use_paper:
-            fused_y = model(image_vis_y, image_ir)
-        else:
-            fused_y = model(image_ir, image_vis_y)
+        fused_y = model(image_ir, image_vis_y)
         fused_y = fused_y[:, :, :h0, :w0]
         fused_y_clamped = fused_y.clamp(0, 1)
 
@@ -164,7 +172,6 @@ def main(args):
     checkpoint_path = args.checkpoint
 
     print(f'Loading model from: {checkpoint_path}')
-    print(f'ufuser_call={args.ufuser_call}')
     model = load_model(checkpoint_path, device, backbone=args.backbone)
 
     os.makedirs(args.outdir, mode=0o777, exist_ok=True)
@@ -186,9 +193,7 @@ def main(args):
     start_time = time.time()
 
     for idx, (image_ir, image_vis) in enumerate(loader):
-        fused_rgb = fuse_batch(
-            model, image_ir, image_vis, device, ufuser_call=args.ufuser_call
-        )  # [1,3,H,W]
+        fused_rgb = fuse_batch(model, image_ir, image_vis, device)
         fused_img = fused_rgb[0]  # [3,H,W]
 
         # Save under the infrared filename when the loader exposes it.
@@ -232,18 +237,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--backbone",
         default="auto",
-        choices=["auto", "ufuser", "metafusion"],
+        choices=["auto", "ufuser", "reconet", "metafusion"],
         help="auto: infer from checkpoint keys",
     )
     parser.add_argument("--gpu", type=str, default="0")
-    parser.add_argument(
-        "--ufuser-call",
-        dest="ufuser_call",
-        type=str,
-        default="named",
-        choices=["named", "paper"],
-        help="named: model(IR, VIS_Y), used by the released weights. paper: model(VIS_Y, IR).",
-    )
 
     args = parser.parse_args()
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu

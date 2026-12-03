@@ -30,10 +30,10 @@ class Hinet_Dataset(Dataset):
                  files1=None, files2=None, data_path=None):
         """
         Args:
-            transforms_: 数据增强
-            files1: IR 文件列表（如果提供，直接使用）
-            files2: VI 文件列表（如果提供，直接使用）
-            data_path: 数据路径（如果 files1/files2 未提供，则从该路径读取）
+            transforms_: paired augmentations
+            files1: infrared paths, if already listed
+            files2: visible paths, if already listed
+            data_path: directory with ir/ and vi/, used when the lists are omitted
         """
         self.transform = transforms_
         
@@ -41,11 +41,11 @@ class Hinet_Dataset(Dataset):
             self.files1 = files1
             self.files2 = files2
         elif data_path is not None:
-            # 从指定路径读取
+            # Read a folder that contains ir/ and vi/.
             self.files1 = natsorted(glob.glob(data_path + "/ir/*"))
             self.files2 = natsorted(glob.glob(data_path + "/vi/*"))
         else:
-            # 默认使用训练集路径
+            # Default to the MSRS training folder.
             self.files1 = natsorted(glob.glob(TRAIN_PATH + "/ir/*"))
             self.files2 = natsorted(glob.glob(TRAIN_PATH + "/vi/*"))
 
@@ -59,7 +59,7 @@ class Hinet_Dataset(Dataset):
         image_ir = np.array(image_ir)
         image_vi = np.array(image_vi)
         
-        # ToTensorV2 不会自动归一化，需要先转换为 float32 并除以 255
+        # ToTensorV2 does not scale to [0, 1], so divide by 255 here.
         image_ir = image_ir.astype(np.float32) / 255.0
         image_vi = image_vi.astype(np.float32) / 255.0
         
@@ -73,13 +73,13 @@ class Hinet_Dataset(Dataset):
         return min(len(self.files1), len(self.files2))
 
 
-# 训练增强：两张图共享同一组随机变换
+# Train augmentation. The same flip and crop are applied to both images.
 train_transform = A.Compose(
     [
         A.HorizontalFlip(p=0.5),
         A.VerticalFlip(p=0.5),
         A.RandomCrop(height=480, width=480),
-        ToTensorV2(),  # 同时作用到 image 和 additional_targets
+        ToTensorV2(),
     ],
     additional_targets={
         "image_ir": "image",
@@ -97,33 +97,27 @@ val_transform = A.Compose(
 
 
 def get_train_val_datasets():
-    """
-    从训练集中划分训练集和验证集
-    
-    Returns:
-        train_dataset: 训练集 Dataset
-        val_dataset: 验证集 Dataset
-    """
-    # 获取所有文件路径
+    """Split the MSRS training folder into train and validation sets."""
+    # Collect paired paths.
     all_files1 = natsorted(glob.glob(TRAIN_PATH + "/ir/*"))
     all_files2 = natsorted(glob.glob(TRAIN_PATH + "/vi/*"))
     
-    # 确保两个列表长度一致
+    # Keep the two lists the same length.
     min_len = min(len(all_files1), len(all_files2))
     all_files1 = all_files1[:min_len]
     all_files2 = all_files2[:min_len]
     
-    # 随机打乱（使用固定种子保证可复现）
+    # Shuffle with a fixed seed so the split is reproducible.
     indices = list(range(min_len))
     random.seed(RANDOM_SEED)
     random.shuffle(indices)
     
-    # 划分训练集和验证集
+    # Hold out the first VAL_RATIO fraction after the shuffle.
     val_size = int(min_len * VAL_RATIO)
     train_indices = indices[val_size:]
     val_indices = indices[:val_size]
     
-    # 创建训练集和验证集
+    # Build the two datasets.
     train_files1 = [all_files1[i] for i in train_indices]
     train_files2 = [all_files2[i] for i in train_indices]
     val_files1 = [all_files1[i] for i in val_indices]
@@ -143,7 +137,7 @@ def get_train_val_datasets():
     return train_dataset, val_dataset
 
 
-# 训练模式：从训练集中划分训练集和验证集
+# Training loaders use the MSRS train/val split.
 train_dataset, val_dataset = get_train_val_datasets()
 
 g = torch.Generator()
@@ -171,7 +165,7 @@ valloader = DataLoader(
     drop_last=False,
 )
 
-# 测试模式：使用测试集
+# The test loader reads the MSRS test folder.
 testloader = DataLoader(
     Hinet_Dataset(transforms_=val_transform, data_path=TEST_PATH),
     batch_size=1,

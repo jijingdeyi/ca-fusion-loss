@@ -1,4 +1,4 @@
-Released U-fuser weights. All use q = 0.90.
+Released U-fuser weights from protocol Q. All use q = 0.90.
 
 | File | lambda_halo | lambda_washout |
 |---|---|---|
@@ -8,5 +8,5 @@ Released U-fuser weights. All use q = 0.90.
 | `ours-best.pth` | 1 | 0.5 |
 
 ```bash
-python test_robust.py --checkpoint model/ours-best.pth --data-path /path/to/MSRS/test --outdir results/MSRS/ours
+python fuse.py --checkpoint model/ours-best.pth --data-path /path/to/MSRS/test --outdir results/MSRS/ours
 ```

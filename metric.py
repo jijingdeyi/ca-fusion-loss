@@ -4,52 +4,13 @@ from scipy.signal import convolve2d
 from Qabf import get_Qabf
 import math
 import torch
-from pytorch_msssim import ssim, ms_ssim
-
-# 验证综合分数：仅 MI / Qabf / VIF。SCD 与 SSIM 仍可记录，但不参与选模。
-
-VAL_METRIC_RANGES = {
-    'mi':   (1.5, 6.5),
-    'vif':  (0.4, 1.2),
-    'qabf': (0.1, 0.8),
-}
-
-
-def composite_validation_score(mi: float, qabf: float, vif: float) -> float:
-    """
-    对 MI、Qabf、VIF 做线性归一化并 clip 到 [0,1]，再取算术平均作为验证 Score。
-    """
-    keys = ("mi", "qabf", "vif")
-    raw = (mi, qabf, vif)
-    normed = []
-    for key, m in zip(keys, raw):
-        lo, hi = VAL_METRIC_RANGES[key]
-        if hi <= lo:
-            normed.append(0.0)
-            continue
-        x = (m - lo) / (hi - lo)
-        normed.append(float(np.clip(x, 0.0, 1.0)))
-    return float(sum(normed) / len(normed))
+from pytorch_msssim import ssim
 
 
 def EN_function(image_array):
-    # 计算图像的直方图
-    histogram, bins = np.histogram(image_array, bins=256, range=(0, 255))
-    # 将直方图归一化
+    histogram, _bins = np.histogram(image_array, bins=256, range=(0, 255))
     histogram = histogram / float(np.sum(histogram))
-    # 计算熵
-    entropy = -np.sum(histogram * np.log2(histogram + 1e-7))
-    return entropy
-
-
-def SF_function(image):
-    image_array = np.array(image)
-    RF = np.diff(image_array, axis=0)
-    RF1 = np.sqrt(np.mean(np.mean(RF**2)))
-    CF = np.diff(image_array, axis=1)
-    CF1 = np.sqrt(np.mean(np.mean(CF**2)))
-    SF = np.sqrt(RF1**2 + CF1**2)
-    return SF
+    return -np.sum(histogram * np.log2(histogram + 1e-7))
 
 
 def SD_function(image_array):
@@ -57,29 +18,6 @@ def SD_function(image_array):
     u = np.mean(image_array)
     SD = np.sqrt(np.sum(np.sum((image_array - u) ** 2)) / (m * n))
     return SD
-
-
-def PSNR_function(A, B, F):
-    A = A / 255.0
-    B = B / 255.0
-    F = F / 255.0
-    m, n = F.shape
-    MSE_AF = np.sum(np.sum((F - A) ** 2)) / (m * n)
-    MSE_BF = np.sum(np.sum((F - B) ** 2)) / (m * n)
-    MSE = 0.5 * MSE_AF + 0.5 * MSE_BF
-    PSNR = 20 * np.log10(255 / np.sqrt(MSE))
-    return PSNR
-
-
-def MSE_function(A, B, F):
-    A = A / 255.0
-    B = B / 255.0
-    F = F / 255.0
-    m, n = F.shape
-    MSE_AF = np.sum(np.sum((F - A) ** 2)) / (m * n)
-    MSE_BF = np.sum(np.sum((F - B) ** 2)) / (m * n)
-    MSE = 0.5 * MSE_AF + 0.5 * MSE_BF
-    return MSE
 
 
 def fspecial_gaussian(shape: tuple[int, int], sigma: float) -> NDArray[np.float64]:
@@ -150,19 +88,19 @@ def _safe_corr(x: np.ndarray, y: np.ndarray, eps: float = 1e-12) -> float:
     xm = x - x.mean()
     ym = y - y.mean()
 
-    # 方差可能接近 0，做保护
+    # Guard a near-zero variance.
     x_var = np.sum(xm * xm)
     y_var = np.sum(ym * ym)
     denom = np.sqrt(max(x_var, 0.0) * max(y_var, 0.0)) + eps
 
     r = float(np.sum(xm * ym) / denom)
-    # 浮点误差可能让 r 略微越界，裁剪回 [-1, 1]
+    # Clip a correlation that drifted slightly outside [-1, 1].
     return float(np.clip(r, -1.0, 1.0))
 
 def CC_function(A, B, F) -> float:
     rAF = _safe_corr(A, F)
     rBF = _safe_corr(B, F)
-    # 用 0.5*(r1+r2) 避免 np.mean 带来的 dtype 花样，直接返回纯 Python float
+    # Average the two correlations as a Python float.
     return float(0.5 * (rAF + rBF))
 
 def SCD_function(A, B, F) -> float:
@@ -177,9 +115,7 @@ def Qabf_function(A, B, F):
 
 
 def Hab(im1, im2, gray_level, use_nats=True):
-    """
-    计算两幅图像之间的互信息。use_nats=True 用 ln（与 /cv-rookie/Metric/metric.py 一致），False 用 log2。
-    """
+    """Mutual information of two images. use_nats selects natural log, otherwise log2."""
     im1 = np.clip(np.asarray(im1, dtype=np.int32), 0, gray_level - 1)
     im2 = np.clip(np.asarray(im2, dtype=np.int32), 0, gray_level - 1)
     log_fn = np.log if use_nats else lambda p: math.log2(p)
@@ -207,7 +143,7 @@ def Hab(im1, im2, gray_level, use_nats=True):
 
 
 def MI_function(A, B, F, gray_level=256, use_nats=True):
-    """融合质量 MI：MI(A,F) + MI(B,F)。use_nats=True 与 cv-rookie 实现一致（自然对数）。"""
+    """Fusion MI: MI(A, F) + MI(B, F). use_nats selects the natural logarithm."""
     MIA = Hab(A, F, gray_level, use_nats=use_nats)
     MIB = Hab(B, F, gray_level, use_nats=use_nats)
     return MIA + MIB
@@ -226,17 +162,7 @@ def AG_function(image):
 
 
 def SSIM_function(A, B, F):
-    """
-    计算 SSIM 指标
-    
-    Args:
-        A: 参考图像 A (numpy array, shape: H, W)
-        B: 参考图像 B (numpy array, shape: H, W)
-        F: 融合图像 (numpy array, shape: H, W)
-    
-    Returns:
-        SSIM 值 (float)
-    """
+    """Mean of SSIM(F, A) and SSIM(F, B). Images are H x W arrays in 0..255."""
     A_t = torch.tensor(A, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
     B_t = torch.tensor(B, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
     F_t = torch.tensor(F, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
@@ -244,24 +170,3 @@ def SSIM_function(A, B, F):
     ssim_A = ssim(A_t, F_t, data_range=255.0)
     ssim_B = ssim(B_t, F_t, data_range=255.0)
     return ((ssim_A + ssim_B) / 2).item()
-
-
-def MS_SSIM_function(A, B, F):
-    """
-    计算 MS-SSIM 指标
-    
-    Args:
-        A: 参考图像 A (numpy array, shape: H, W)
-        B: 参考图像 B (numpy array, shape: H, W)
-        F: 融合图像 (numpy array, shape: H, W)
-    
-    Returns:
-        MS-SSIM 值 (float)
-    """
-    A_t = torch.tensor(A, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
-    B_t = torch.tensor(B, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
-    F_t = torch.tensor(F, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
-
-    ms_ssim_A = ms_ssim(A_t, F_t, data_range=255.0)
-    ms_ssim_B = ms_ssim(B_t, F_t, data_range=255.0)
-    return ((ms_ssim_A + ms_ssim_B) / 2).item()

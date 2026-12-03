@@ -48,7 +48,6 @@ model/*-lambdas.json
 /fuse_detect_subset.py
 /fuse_named.py
 /make_*.py
-/reconet.py
 /run_*.py
 /scripts/
 /model/ablation_e56/

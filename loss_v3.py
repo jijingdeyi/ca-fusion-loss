@@ -57,8 +57,8 @@ class fusion_loss_mef(nn.Module):
     def __init__(self,
                  w_l1=20,
                  w_grad=20,
-                 lambda_halo=0.5,
-                 lambda_bloom=0.2,
+                 lambda_halo=1.0,
+                 lambda_washout=0.5,
                  q_bright=0.90,
                  delta=0.0):
         super(fusion_loss_mef, self).__init__()
@@ -67,7 +67,7 @@ class fusion_loss_mef(nn.Module):
         self.w_l1 = w_l1
         self.w_grad = w_grad
         self.lambda_halo = float(lambda_halo)
-        self.lambda_bloom = float(lambda_bloom)
+        self.lambda_washout = float(lambda_washout)
         self.q_bright = q_bright
         self.delta = delta
 
@@ -88,9 +88,9 @@ class fusion_loss_mef(nn.Module):
         vis = image_B[:, :1, :, :]
         return self._bright_and_dominant(vis, ir, self.q_bright, self.delta).detach()
 
-    def get_M_bloom_mask_union(self, image_A, image_B=None):
+    def get_M_washout_mask(self, image_A, image_B=None):
         if image_B is None:
-            raise TypeError("Washout mask needs IR and VIS: get_M_bloom_mask_union(ir, vis_y)")
+            raise TypeError("Washout mask needs IR and VIS: get_M_washout_mask(ir, vis_y)")
         ir = image_A[:, :1, :, :]
         vis = image_B[:, :1, :, :]
         return self._bright_and_dominant(ir, vis, self.q_bright, self.delta).detach()
@@ -110,10 +110,10 @@ class fusion_loss_mef(nn.Module):
         loss_gradient = self.w_grad * self.L_Grad(image_A, image_B, image_fused)
 
         m_halo = self.get_M_halo_mask_union(ir, vis)
-        m_wash = self.get_M_bloom_mask_union(ir, vis)
+        m_wash = self.get_M_washout_mask(ir, vis)
         loss_halo = self._masked_l1(fused, ir, m_halo)
         loss_wash = self._masked_l1(fused, vis, m_wash)
-        loss_reg = self.lambda_halo * loss_halo + self.lambda_bloom * loss_wash
+        loss_reg = self.lambda_halo * loss_halo + self.lambda_washout * loss_wash
 
         fusion_loss = loss_l1 + loss_gradient + loss_reg
         mask_cov = m_halo.mean() + m_wash.mean()

@@ -24,6 +24,7 @@ from metric import (
     SSIM_function,
 )
 from metafusion_net import FusionNet, _weights_init
+from reconet import Fuser
 from Ufuser import Ufuser
 
 
@@ -32,10 +33,27 @@ from PIL import Image
 
 warnings.filterwarnings('ignore')
 
-# 在 TensorBoard 预览中展示 Mbloom 与 Mhalo（仅当损失模块提供 mask 接口时生效）
-PREVIEW_WITH_MASK = True
-# 固定预览样本（来自 TRAIN_PATH，和 train/val 切分无关）
+# Fixed TensorBoard previews from the training folder. The split does not affect them.
 PREVIEW_IMAGE_IDS = {"00917N", "01185N", "01154N", "00326D", "00328D"}
+W_INT = 20.0
+EMA_DECAY = 0.999
+
+
+class ModelEMA:
+    """Exponential moving average of a state dict. Protocol U reports this copy."""
+
+    def __init__(self, model, decay=EMA_DECAY):
+        self.decay = float(decay)
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    def update(self, model):
+        decay = self.decay
+        with torch.no_grad():
+            for key, value in model.state_dict().items():
+                if torch.is_floating_point(value):
+                    self.shadow[key].mul_(decay).add_(value.detach(), alpha=1.0 - decay)
+                else:
+                    self.shadow[key].copy_(value)
 
 def seed_everything(seed=3407):
     os.environ['PYTHONHASHSEED'] = str(seed)
@@ -72,7 +90,7 @@ def make_preview_tensor(image_vis, image_ir, fused_y, image_vis_ycrcb=None,
     vis = image_vis[0].detach().cpu().clamp(0, 1)  # [3, H, W]
     ir = image_ir[0].detach().cpu().clamp(0, 1)    # [1, H, W]
     
-    # Convert IR to RGB for display (灰度复制到 3 通道)
+    # Repeat a one-channel infrared image so it can sit beside RGB panels.
     if ir.shape[0] == 1:
         ir = ir.repeat(3, 1, 1)
     
@@ -82,7 +100,7 @@ def make_preview_tensor(image_vis, image_ir, fused_y, image_vis_ycrcb=None,
             fused_y[0:1].detach().cpu().clamp(0, 1),
             image_vis_ycrcb[0:1, 1:2].detach().cpu(),  # Cr
             image_vis_ycrcb[0:1, 2:3].detach().cpu()   # Cb
-        ], dim=1)  # 在通道维度拼接: [1, 3, H, W]
+        ], dim=1)
         fused_rgb = YCrCb2RGB(fused_ycrcb).squeeze(0).clamp(0, 1)
     else:
         # Fallback: convert grayscale to RGB
@@ -90,7 +108,7 @@ def make_preview_tensor(image_vis, image_ir, fused_y, image_vis_ycrcb=None,
         if fused_rgb.shape[0] == 1:
             fused_rgb = fused_rgb.repeat(3, 1, 1)
 
-    # 掩膜可视化：单通道复制成 3 通道
+    # Copy a one-channel mask to three channels for the preview strip.
     def mask_to_rgb(mask):
         # mask: [B,1,H,W]
         m = mask[0].detach().cpu().clamp(0, 1)  # [1, H, W]
@@ -99,19 +117,18 @@ def make_preview_tensor(image_vis, image_ir, fused_y, image_vis_ycrcb=None,
         return m
 
     if (Mbloom is not None) and (Mhalo is not None):
-        Mbloom_rgb = mask_to_rgb(Mbloom)
-        Mhalo_rgb = mask_to_rgb(Mhalo)
-        # 按顺序拼接：IR | VIS | Mbloom | Mhalo | FusedRGB
-        preview = torch.cat([ir, vis, Mbloom_rgb, Mhalo_rgb, fused_rgb], dim=2)
+        # IR | VIS | washout mask | halo mask | fused RGB
+        preview = torch.cat(
+            [ir, vis, mask_to_rgb(Mbloom), mask_to_rgb(Mhalo), fused_rgb], dim=2
+        )
     else:
-        # 兼容旧逻辑：VIS | IR | FusedRGB
         preview = torch.cat([vis, ir, fused_rgb], dim=2)
 
     return preview
 
 
 def build_fixed_previews_from_train_path(train_path, preview_ids):
-    """直接从 TRAIN_PATH 读取固定预览样本。"""
+    """Load the fixed preview pairs from the training folder."""
     samples = []
     for sample_id in sorted(preview_ids):
         ir_candidates = sorted(glob.glob(os.path.join(train_path, "ir", f"{sample_id}.*")))
@@ -128,27 +145,40 @@ def build_fixed_previews_from_train_path(train_path, preview_ids):
 
 
 def build_train_model(backbone="ufuser"):
-    """Build the fusion network. Paper main results use U-fuser (EMMA)."""
+    """Build a backbone. U-fuser is the paper default. ReCoNet and MetaFusion use the same loss.
+
+    MetaFusion uses the fused-image head: the last 1x1 convolution has one output channel.
+    """
     if backbone == "ufuser":
         return Ufuser()
+
+    if backbone == "reconet":
+        class ReCoNetTrain(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.fuser = Fuser()
+
+            def forward(self, ir: torch.Tensor, vi: torch.Tensor) -> torch.Tensor:
+                return self.fuser(torch.cat([ir, vi], dim=1))
+
+        return ReCoNetTrain()
 
     if backbone != "metafusion":
         raise ValueError(f"Unknown backbone: {backbone}")
 
-    class MetaFusionTrainModel(nn.Module):
+    class MetaFusionImage(nn.Module):
         def __init__(self):
             super().__init__()
             self.fusion = FusionNet(block_num=3, feature_out=False)
+            self.fusion.block2[10] = nn.Conv2d(64, 1, kernel_size=1, stride=1, padding=0)
             self.fusion.apply(_weights_init)
 
         def forward(self, ir: torch.Tensor, vi: torch.Tensor) -> torch.Tensor:
             x = torch.cat([ir, vi, torch.abs(ir - vi), torch.max(ir, vi)], dim=1)
-            _, weights = self.fusion(x)  # [B,2,H,W], sigmoid output
-            weights = torch.softmax(weights, dim=1)
-            fused = weights[:, 0:1, :, :] * ir + weights[:, 1:2, :, :] * vi
-            return fused.clamp(0.0, 1.0)
+            _features, fused = self.fusion(x)
+            return fused
 
-    return MetaFusionTrainModel()
+    return MetaFusionImage()
 
 
 def net_trainable_params(train_model, backbone):
@@ -158,15 +188,9 @@ def net_trainable_params(train_model, backbone):
     return list(train_model.parameters())
 
 
-def forward_fused_y(model, image_ir, image_vis_y, ufuser_call="named"):
-    """Fusion forward. ``named`` is (IR, VIS_Y); ``paper`` matches 151334: (VIS_Y, IR)."""
-    if ufuser_call == "paper":
-        out = model(image_vis_y, image_ir)
-    elif ufuser_call == "named":
-        out = model(image_ir, image_vis_y)
-    else:
-        raise ValueError(f"Unknown ufuser_call: {ufuser_call}")
-    return out.clamp(0.0, 1.0)
+def forward_fused_y(model, image_ir, image_vis_y):
+    """Fuse infrared and visible luminance. Every released weight uses this argument order."""
+    return model(image_ir, image_vis_y).clamp(0.0, 1.0)
 
 
 def snapshot_loss_hparams(train_loss):
@@ -176,13 +200,13 @@ def snapshot_loss_hparams(train_loss):
         "w_l1": float(train_loss.w_l1),
         "w_grad": float(train_loss.w_grad),
         "lambda_halo": float(train_loss.lambda_halo),
-        "lambda_bloom": float(train_loss.lambda_bloom),
+        "lambda_washout": float(train_loss.lambda_washout),
     }
 
 
 def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
-          backbone="ufuser", ufuser_call="named", lambda_halo=1.0, lambda_bloom=0.5,
-          q_bright=0.90):
+          backbone="ufuser", protocol="q", lambda_halo=1.0, lambda_washout=0.5,
+          q_bright=0.90, epochs=200):
 
     lr_start = 5e-4
     model_path = './model'
@@ -193,32 +217,37 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
     
     train_model = build_train_model(backbone)
     train_model.to(device)
-    # init_weights(train_model)
     train_model.train()
 
-    if backbone != "ufuser" and ufuser_call == "paper":
-        logger.warning("ufuser_call=paper is ignored for backbone=%s", backbone)
-        ufuser_call = "named"
-
     train_loss = fusion_loss_mef(
-        lambda_halo=lambda_halo, lambda_bloom=lambda_bloom, q_bright=q_bright
+        lambda_halo=lambda_halo, lambda_washout=lambda_washout, q_bright=q_bright
     )
     train_loss.to(device)
     net_params = net_trainable_params(train_model, backbone)
 
     optimizer = torch.optim.Adam(net_params, lr=lr_start)
-
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='max', factor=0.75, patience=2, min_lr=1e-6
-    )
-    epoch = 200
+    # Protocol Q selects the checkpoint with validation Qabf and steps a plateau schedule.
+    # Protocol U runs a fixed cosine for `epochs` and keeps the last weights plus an EMA.
+    if protocol == "q":
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode='max', factor=0.75, patience=2, min_lr=1e-6
+        )
+        ema = None
+    elif protocol == "u":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=epochs, eta_min=1e-6
+        )
+        ema = ModelEMA(train_model, decay=EMA_DECAY)
+    else:
+        raise ValueError(f"Unknown protocol: {protocol}")
+    epoch = epochs
 
     st = glob_st = time.time()
     val_best_score = 0.0
     patience_max = 20
     patience = 0
     
-    # 生成实验ID（用于统一日志、tensorboard 与模型命名）
+    # One id for the log file, TensorBoard directory, and checkpoint names.
     if exp_name is None:
         exp_id = time.strftime("%Y%m%d-%H%M%S")
     else:
@@ -228,31 +257,28 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
     os.makedirs(tb_log_dir, exist_ok=True)
     writer = SummaryWriter(log_dir=tb_log_dir)
     logger.info(f'Train start! Experiment: {exp_id}')
-    logger.info("backbone=%s, train_batch=%s, ufuser_call=%s",
-                backbone, getattr(trainloader, "batch_size", None), ufuser_call)
-    if backbone == "ufuser" and ufuser_call == "paper":
-        logger.info("U-fuser call is (VIS_Y, IR), matching checkpoint 20260403-151334.")
-    elif backbone == "ufuser":
-        logger.info("U-fuser call is (IR, VIS_Y): I_en←IR, V_en←VIS.")
+    logger.info("protocol=%s, backbone=%s, epochs=%s, train_batch=%s",
+                protocol, backbone, epoch, getattr(trainloader, "batch_size", None))
+    logger.info("Forward is model(IR, VIS_Y).")
+    selection = "validation Qabf, plateau LR, early stop" if protocol == "q" else "cosine LR, last epoch and EMA, validation is not used"
     logger.info(
-        "loss_v3 => additive max-int/max-grad, no SSIM, fixed lambdas. "
-        "w_l1=%.2f, w_grad=%.2f, lambda_halo=%.3f, lambda_bloom=%.3f, "
-        "q_bright=%.2f, delta=%.3f. "
-        "Halo mask: VIS>=q AND VIS>IR. Washout mask: IR>=q AND IR>VIS. "
-        "Val selection: Qabf only.",
+        "loss_v3: max-intensity and max-gradient, no SSIM, fixed regional weights. "
+        "w_l1=%.2f, w_grad=%.2f, lambda_halo=%.3f, lambda_washout=%.3f, "
+        "q_bright=%.2f, delta=%.3f. Selection: %s.",
         train_loss.w_l1,
         train_loss.w_grad,
         train_loss.lambda_halo,
-        train_loss.lambda_bloom,
+        train_loss.lambda_washout,
         train_loss.q_bright,
         train_loss.delta,
+        selection,
     )
     cov = max(1.0 - train_loss.q_bright, 1e-6)
     logger.info(
         "Per-pixel pull vs intensity on candidate pixels is about "
         "halo=%.2fx, washout=%.2fx  (lambda / (w_l1 * (1-q)), q=%.2f).",
         train_loss.lambda_halo / (train_loss.w_l1 * cov),
-        train_loss.lambda_bloom / (train_loss.w_l1 * cov),
+        train_loss.lambda_washout / (train_loss.w_l1 * cov),
         train_loss.q_bright,
     )
 
@@ -287,7 +313,6 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                     train_model,
                     image_ir,
                     image_vis_ycrcb[:, 0:1, :, :],
-                    ufuser_call=ufuser_call,
                 )
 
                 if it == 0:
@@ -308,29 +333,17 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                             f"max={fused_max:.4g}, mean={fused_mean:.4g})"
                         )
                 
-                # 生成对抗样本
-                # image_vis_adv, image_ir_adv = attack(image_vis, image_ir, train_model, train_loss)
-
-                # logits_adv = train_model(image_vis_adv, image_ir_adv)
-                
-
                 optimizer.zero_grad()
-
 
                 loss_total, loss_grad, loss_l1, loss_reg, mask_cov = train_loss(
                     image_ir, image_vis_ycrcb[:, 0:1, :, :], logits
                 )
-                # loss_total_adv, loss_mse_adv, loss_ssim_adv = train_loss(logits_adv, image_gt_ycbcr)
-
-                # loss = loss_total + loss_total_adv
                 loss = loss_total
-                
-                # 检查损失是否为 NaN 或 Inf
                 if torch.isnan(loss) or torch.isinf(loss):
                     logger.warning(f"Loss is NaN or Inf at epoch {epo}, iter {it}, skipping...")
                     continue
                 
-                # 累积loss用于epoch平均
+                # Accumulate this iteration for the epoch mean.
                 epoch_losses.append(loss.item())
                 epoch_loss_dict['loss_grad'].append(float(loss_grad.detach().cpu()))
                 epoch_loss_dict['loss_l1'].append(float(loss_l1.detach().cpu()))
@@ -339,13 +352,15 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                 
                 loss.backward()
                 
-                # 梯度裁剪，防止梯度爆炸
+                # Clip gradients. The paper uses a maximum norm of 1.
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     net_params,
                     max_norm=1.0,
                 )
                 
                 optimizer.step()
+                if ema is not None:
+                    ema.update(train_model)
                 
                 ed = time.time()
                 t_intv, glob_t_intv = ed - st, ed - glob_st
@@ -354,13 +369,13 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                           * (glob_t_intv / (now_it)))
                 eta = str(datetime.timedelta(seconds=eta))
                 
-                # 每50个iteration输出一次进度（可选，用于监控训练进度）
+                # Log every 50 iterations.
                 if now_it % 50 == 0:
                     logger.info(f"Epoch {epo+1}/{epoch}, Iter {it+1}/{len(trainloader)}, "
                               f"loss: {loss.item():.4f}, eta: {eta}")
                 st = ed
             
-            # 每个epoch结束时输出平均训练loss
+            # Epoch training loss.
             avg_epoch_loss = sum(epoch_losses) / len(epoch_losses) if epoch_losses else 0.0
             avg_loss_dict = {key: sum(vals) / len(vals) if vals else 0.0 
                             for key, vals in epoch_loss_dict.items()}
@@ -379,7 +394,9 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
             writer.add_scalar('train/lr', current_lr, epo + 1)
             writer.add_scalar('train/grad_norm', float(grad_norm), epo + 1)
 
-            # 验证阶段
+            # Validation metrics are recorded for both protocols.
+            # Protocol Q uses Qabf for the learning rate, the best checkpoint, and early stopping.
+            # Protocol U does not.
             train_model.eval()
             total_mi = 0.0
             total_qabf = 0.0
@@ -395,31 +412,15 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                     image_vis_ycrcb = RGB2YCrCb(image_vis)
                     image_vis_y = image_vis_ycrcb[:, 0:1, :, :]
 
-                    fused = forward_fused_y(
-                        train_model,
-                        image_ir,
-                        image_vis_y,
-                        ufuser_call=ufuser_call,
-                    )
+                    fused = forward_fused_y(train_model, image_ir, image_vis_y)
                     fused_clamped = fused.clamp(0, 1)
 
                     if tb_image_every > 0 and (epo % tb_image_every == 0) and it < 3:
-                        use_masks = (
-                            PREVIEW_WITH_MASK
-                            and hasattr(train_loss, 'get_M_bloom_mask_union')
-                            and hasattr(train_loss, 'get_M_halo_mask_union')
+                        preview = make_preview_tensor(
+                            image_vis, image_ir, fused_clamped, image_vis_ycrcb,
+                            Mbloom=train_loss.get_M_washout_mask(image_ir, image_vis_y),
+                            Mhalo=train_loss.get_M_halo_mask_union(image_ir, image_vis_y),
                         )
-                        if use_masks:
-                            Mbloom = train_loss.get_M_bloom_mask_union(image_ir, image_vis_y)
-                            Mhalo = train_loss.get_M_halo_mask_union(image_ir, image_vis_y)
-                            preview = make_preview_tensor(
-                                image_vis, image_ir, fused_clamped, image_vis_ycrcb,
-                                Mbloom=Mbloom, Mhalo=Mhalo
-                            )
-                        else:
-                            preview = make_preview_tensor(
-                                image_vis, image_ir, fused_clamped, image_vis_ycrcb
-                            )
                         writer.add_image(f'val/preview_{it}', preview, epo + 1)
                         
                         if it == 0:
@@ -444,7 +445,7 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                     total_ssim += ssim_val
                     val_count += 1
 
-            # 验证集上记录五项；选模和学习率只看 Qabf
+            # Five validation scores are logged. Only protocol Q uses Qabf.
             avg_mi = total_mi / val_count
             avg_qabf = total_qabf / val_count
             avg_scd = total_scd / val_count
@@ -468,41 +469,28 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
             writer.add_scalar('val/ssim', avg_ssim, epo + 1)
             writer.add_scalar('val/score', val_score, epo + 1)
 
-            # 固定样本预览（每个 epoch 同一组，来自 TRAIN_PATH）
+            # The same preview pairs every epoch, taken from the training folder.
             if tb_image_every > 0 and (epo % tb_image_every == 0):
                 train_model.eval()
                 with torch.no_grad():
                     for sample_id, ir_cpu, vis_cpu in fixed_preview_samples:
-                        image_ir = ir_cpu.unsqueeze(0).to(device)   # [1,1,H,W]
-                        image_vis = vis_cpu.unsqueeze(0).to(device) # [1,3,H,W]
+                        image_ir = ir_cpu.unsqueeze(0).to(device)
+                        image_vis = vis_cpu.unsqueeze(0).to(device)
                         image_vis_ycrcb = RGB2YCrCb(image_vis)
                         image_vis_y = image_vis_ycrcb[:, 0:1, :, :]
-                        fused = forward_fused_y(
-                            train_model,
-                            image_ir,
-                            image_vis_y,
-                            ufuser_call=ufuser_call,
-                        ).clamp(0, 1)
-
-                        use_masks = (
-                            PREVIEW_WITH_MASK
-                            and hasattr(train_loss, 'get_M_bloom_mask_union')
-                            and hasattr(train_loss, 'get_M_halo_mask_union')
+                        fused = forward_fused_y(train_model, image_ir, image_vis_y)
+                        preview = make_preview_tensor(
+                            image_vis, image_ir, fused, image_vis_ycrcb,
+                            Mbloom=train_loss.get_M_washout_mask(image_ir, image_vis_y),
+                            Mhalo=train_loss.get_M_halo_mask_union(image_ir, image_vis_y),
                         )
-                        if use_masks:
-                            Mbloom = train_loss.get_M_bloom_mask_union(image_ir, image_vis_y)
-                            Mhalo = train_loss.get_M_halo_mask_union(image_ir, image_vis_y)
-                            preview = make_preview_tensor(
-                                image_vis, image_ir, fused, image_vis_ycrcb,
-                                Mbloom=Mbloom, Mhalo=Mhalo
-                            )
-                        else:
-                            preview = make_preview_tensor(image_vis, image_ir, fused, image_vis_ycrcb)
                         writer.add_image(f'fixed_preview/{sample_id}', preview, epo + 1)
 
-            # 根据验证指标更新学习率
-            scheduler.step(val_score)
+            if protocol == "u":
+                scheduler.step()
+                continue
 
+            scheduler.step(val_score)
             if val_score > val_best_score:
                 old_score = val_best_score
                 val_best_score = val_score
@@ -514,6 +502,7 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                 best_model_path = new_best_model_path
                 hparams = snapshot_loss_hparams(train_loss)
                 hparams.update({
+                    "protocol": protocol,
                     "epoch": epo + 1,
                     "val_score": float(val_best_score),
                     "val_mi": float(avg_mi),
@@ -529,62 +518,82 @@ def train(logger, exp_name=None, tb_root='./logs/tensorboard', tb_image_every=1,
                 patience = 0
             else:
                 patience += 1
-                logger.info(f"Val score not improved. Patience: {patience}/{patience_max}")
+                logger.info(f"Val Qabf not improved. Patience: {patience}/{patience_max}")
                 if patience >= patience_max:
-                    logger.info("Early stopping triggered at epoch {}".format(epo))
+                    logger.info("Early stopping triggered at epoch {}".format(epo + 1))
                     break
     finally:
         writer.close()
         hparams = snapshot_loss_hparams(train_loss)
+        hparams["protocol"] = protocol
         last_model_path = os.path.join(model_path, f"{exp_id}-last.pth")
         torch.save(train_model.state_dict(), last_model_path)
         with open(os.path.join(model_path, f"{exp_id}-last-hparams.json"), "w") as f:
             json.dump(hparams, f, indent=2)
         logger.info("Saved last-epoch model: %s", last_model_path)
+        if ema is not None:
+            ema_path = os.path.join(model_path, f"{exp_id}-ema.pth")
+            torch.save(ema.shadow, ema_path)
+            logger.info("Saved EMA model: %s", ema_path)
+
+
+def resolve_regional_weights(protocol, q_bright, lambda_halo, lambda_washout, pull):
+    """Paper defaults: Ours_Q is (1, 0.5); Ours_U is unit pull, (2, 2) at q=0.90.
+
+    An explicit weight is kept. --pull sets both weights to pull * 20 * (1 - q).
+    """
+    if pull is not None:
+        weight = float(pull) * W_INT * (1.0 - q_bright)
+        return weight, weight
+    if protocol == "u":
+        unit = W_INT * (1.0 - q_bright)
+        return (unit if lambda_halo is None else lambda_halo,
+                unit if lambda_washout is None else lambda_washout)
+    return (1.0 if lambda_halo is None else lambda_halo,
+            0.5 if lambda_washout is None else lambda_washout)
 
 
 if __name__ == "__main__":
 
-    parser = argparse.ArgumentParser(description="Train fusion with fixed halo/washout weights.")
-    parser.add_argument("--backbone", type=str, default="ufuser", choices=["ufuser", "metafusion"])
-    parser.add_argument("--gpu", type=str, default="0")
-    parser.add_argument("--tag", type=str, default="",
-                        help="Optional run-name suffix. Auto-set from lambda_halo/bloom if empty.")
-    parser.add_argument("--lambda_halo", type=float, default=1.0,
-                        help="Fixed halo weight. Not learned. Paper default: 1.0")
-    parser.add_argument("--lambda_bloom", type=float, default=0.5,
-                        help="Fixed washout weight (--lambda_bloom is the historical flag name). Paper default: 0.5")
-    parser.add_argument("--q-bright", dest="q_bright", type=float, default=0.90,
-                        help="Intensity quantile for candidate halo/washout masks.")
-    parser.add_argument(
-        "--ufuser-call",
-        dest="ufuser_call",
-        type=str,
-        default="named",
-        choices=["named", "paper"],
-        help="named: model(IR, VIS_Y). paper: model(VIS_Y, IR).",
+    parser = argparse.ArgumentParser(
+        description="Train with protocol Q (Qabf selection) or protocol U (unit-pull cosine)."
     )
+    parser.add_argument("--protocol", choices=["q", "u"], default="q",
+                        help="q: plateau LR and best validation Qabf. u: cosine, last epoch, and EMA.")
+    parser.add_argument("--backbone", type=str, default="ufuser",
+                        choices=["ufuser", "reconet", "metafusion"])
+    parser.add_argument("--gpu", type=str, default="0")
+    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument("--tag", type=str, default="",
+                        help="Optional run-name suffix.")
+    parser.add_argument("--lambda_halo", type=float, default=None,
+                        help="Halo weight. Default is 1 for protocol Q and the unit-pull value for protocol U.")
+    parser.add_argument("--lambda_washout", "--lambda_bloom", dest="lambda_washout",
+                        type=float, default=None,
+                        help="Washout weight. --lambda_bloom is the old flag name.")
+    parser.add_argument("--pull", type=float, default=None,
+                        help="Set both regional weights to pull * 20 * (1 - q). Protocol U uses pull=1.")
+    parser.add_argument("--q-bright", dest="q_bright", type=float, default=0.90,
+                        help="Intensity quantile for the halo and washout masks.")
     args = parser.parse_args()
 
     os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
     seed_everything(2026)
+    lambda_halo, lambda_washout = resolve_regional_weights(
+        args.protocol, args.q_bright, args.lambda_halo, args.lambda_washout, args.pull
+    )
 
     logpath = './logs'
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    auto_tag = []
+    auto_tag = [f"protocol-{args.protocol}"]
     if args.backbone != "ufuser":
         auto_tag.append(args.backbone)
-    if args.backbone == "ufuser" and args.ufuser_call == "paper":
-        auto_tag.append("paper-call")
     auto_tag.append(
-        f"h{str(args.lambda_halo).replace('.', 'p')}-w{str(args.lambda_bloom).replace('.', 'p')}"
+        f"h{str(lambda_halo).replace('.', 'p')}-w{str(lambda_washout).replace('.', 'p')}"
     )
     if abs(args.q_bright - 0.90) > 1e-8:
         auto_tag.append(f"q{str(args.q_bright).replace('.', 'p')}")
-    if args.tag:
-        run_id = f"{stamp}-{args.tag}"
-    else:
-        run_id = f"{stamp}-{'-'.join(auto_tag)}"
+    run_id = f"{stamp}-{args.tag}" if args.tag else f"{stamp}-{'-'.join(auto_tag)}"
     logger = logging.getLogger()
     setup_logger(logpath, run_id=run_id)
     train(
@@ -593,10 +602,11 @@ if __name__ == "__main__":
         tb_root=os.path.join(logpath, 'tensorboard'),
         tb_image_every=1,
         backbone=args.backbone,
-        ufuser_call=args.ufuser_call,
-        lambda_halo=args.lambda_halo,
-        lambda_bloom=args.lambda_bloom,
+        protocol=args.protocol,
+        lambda_halo=lambda_halo,
+        lambda_washout=lambda_washout,
         q_bright=args.q_bright,
+        epochs=args.epochs,
     )
     logger.info("Train finish!")
 
