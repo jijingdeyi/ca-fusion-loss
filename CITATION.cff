@@ -5,6 +5,14 @@ type: software
 authors:
   - family-names: Yang
     given-names: Kaixuan
+  - family-names: Xiang
+    given-names: Wei
+  - family-names: Chen
+    given-names: Zhenshuai
+  - family-names: Jin
+    given-names: Tong
+  - family-names: Liu
+    given-names: Yunpeng
 repository-code: "https://github.com/jijingdeyi/ca-fusion-loss"
 license: MIT
 year: 2026
