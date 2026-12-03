@@ -24,9 +24,14 @@ _load_dotenv(ROOT / ".env")
 
 DATA_ROOT = Path(os.environ.get("IVIF_DATA_ROOT", ROOT / "data")).expanduser().resolve()
 
+# Optional third-party fusion images for figure and official-result scripts.
+# Layout: $IVIF_SOTA_ROOT/<dataset>/<method>/*.png
+SOTA_ROOT = Path(os.environ.get("IVIF_SOTA_ROOT", DATA_ROOT / "sota")).expanduser().resolve()
+
 TRAIN_PATH = str(DATA_ROOT / "MSRS" / "train")
 TEST_PATH = str(DATA_ROOT / "MSRS" / "test")
 DETECT_PATH = str(DATA_ROOT / "MSRS" / "detection")
+DETECT_LABELS = str(DATA_ROOT / "MSRS" / "detection" / "labels")
 
 # Layout expected under IVIF_DATA_ROOT. Each entry is a folder that contains ir/ and vi/.
 EVAL_DATASETS = [

@@ -26,7 +26,7 @@ __pycache__/
 *.so
 .ipynb_checkpoints
 
-# Checkpoints (the released default weight is force-added; see README)
+# Checkpoints. The four released U-fuser weights are the exceptions.
 *.pth
 *.pkl
 *.ckpt
@@ -34,9 +34,24 @@ __pycache__/
 *.hdf5
 model/*-hparams.json
 model/*-lambdas.json
+!model/base.pth
+!model/halo-only.pth
+!model/washout-only.pth
 !model/ours-best.pth
 !model/README.md
 !model/.gitkeep
+
+# Evaluation, figure, and paper-experiment scripts stay on disk but are not published.
+/bb_fvfi_eval.py
+/eval_*.py
+/fig_text.py
+/fuse_detect_subset.py
+/fuse_named.py
+/make_*.py
+/reconet.py
+/run_*.py
+/scripts/
+/model/ablation_e56/
 
 # Jupyter / env
 .venv
@@ -52,6 +67,14 @@ ENV/
 *~
 .DS_Store
 .cursor/
+.claude/
+
+# Machine-local job scripts and one-off backups (kept on disk, not published)
+local/
+.restore_backup*/
+
+# Unreleased ablation snapshots
+model/ablation_e200/
 
 # Fusion outputs and detection dumps
 results/

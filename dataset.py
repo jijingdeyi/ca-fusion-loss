@@ -185,32 +185,29 @@ testloader = DataLoader(
 
 
 if __name__ == "__main__":
-    # 显示数据集信息
     print("=" * 60)
-    print("数据集信息")
+    print("Dataset")
     print("=" * 60)
-    print(f"验证集比例: {VAL_RATIO * 100:.1f}%")
-    print(f"随机种子: {RANDOM_SEED}")
+    print(f"Validation ratio: {VAL_RATIO * 100:.1f}%")
+    print(f"Random seed: {RANDOM_SEED}")
     print()
     test_dataset = Hinet_Dataset(transforms_=val_transform, data_path=TEST_PATH)
-    
-    print(f"训练集大小: {len(train_dataset)}")
-    print(f"验证集大小: {len(val_dataset)}")
-    print(f"测试集大小: {len(test_dataset)}")
+
+    print(f"Train size: {len(train_dataset)}")
+    print(f"Val size: {len(val_dataset)}")
+    print(f"Test size: {len(test_dataset)}")
     print()
 
-    
-    # 测试数据加载
-    print("测试数据加载...")
+    print("Loading one batch...")
     for ir, vi in trainloader:
-        print(f"训练集 batch - IR shape: {ir.shape}, VI shape: {vi.shape}")
+        print(f"Train batch - IR shape: {ir.shape}, VI shape: {vi.shape}")
         break
-    
+
     for ir, vi in valloader:
-        print(f"验证集 batch - IR shape: {ir.shape}, VI shape: {vi.shape}")
+        print(f"Val batch - IR shape: {ir.shape}, VI shape: {vi.shape}")
         break
-    
+
     for ir, vi in testloader:
-        print(f"测试集 batch - IR shape: {ir.shape}, VI shape: {vi.shape}")
+        print(f"Test batch - IR shape: {ir.shape}, VI shape: {vi.shape}")
         break
     print("=" * 60)

@@ -9,9 +9,12 @@ import torch
 import torch.nn.functional as F
 import torch.nn as nn
 
+from torch.utils.data import DataLoader
+
 from metafusion_net import FusionNet, _weights_init
 from Ufuser import Ufuser
-from dataset import testloader
+from config import TEST_PATH
+from dataset import Hinet_Dataset, val_transform
 from rgb2ycbcr import RGB2YCrCb, YCrCb2RGB
 
 
@@ -72,19 +75,19 @@ def load_model(checkpoint_path: str, device: torch.device, backbone: str = "auto
 
 
 def _ensure_vis_rgb(image_vis: torch.Tensor) -> torch.Tensor:
-    """可见光为单通道（灰度）时复制为 3 通道，便于 RGB2YCrCb。"""
+    """Repeat a single-channel visible image to 3 channels for RGB2YCrCb."""
     if image_vis.dim() != 4:
-        raise ValueError(f"image_vis 期望 [B,C,H,W]，当前 shape={tuple(image_vis.shape)}")
+        raise ValueError(f"image_vis must be [B,C,H,W], got shape={tuple(image_vis.shape)}")
     c = image_vis.size(1)
     if c == 1:
         return image_vis.expand(-1, 3, -1, -1).contiguous()
     if c == 3:
         return image_vis
-    raise ValueError(f"可见光通道数应为 1 或 3，当前 C={c}")
+    raise ValueError(f"visible image must have 1 or 3 channels, got C={c}")
 
 
 def _align_ir_vis_spatial(image_ir: torch.Tensor, image_vis: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """IR / VIS 高宽不一致时，将可见光双线性缩放到与红外一致（与按对融合一致）。"""
+    """Bilinearly resize the visible image when its height or width differs from infrared."""
     _, _, hi, wi = image_ir.shape
     _, _, hv, wv = image_vis.shape
     if (hi, wi) == (hv, wv):
@@ -96,26 +99,23 @@ def _align_ir_vis_spatial(image_ir: torch.Tensor, image_vis: torch.Tensor) -> tu
 
 
 def _pad_hw_to_multiple(x: torch.Tensor, mult: int = 8) -> tuple[torch.Tensor, int, int]:
-    """
-    为兼容不同网络结构，支持将 H/W pad 到 mult 的倍数并在输出端裁回。
-    返回 (pad 后的张量, 原始 H, 原始 W)，用于输出裁回。
-    """
+    """Pad H and W up to a multiple of `mult`. Returns (padded, original H, original W)."""
     _, _, h, w = x.shape
     pad_h = (-h) % mult
     pad_w = (-w) % mult
     if pad_h == 0 and pad_w == 0:
         return x, h, w
-    # F.pad: (左, 右, 上, 下) 对应 W 与 H
+    # F.pad order is (left, right, top, bottom), i.e. W then H.
     x = F.pad(x, (0, pad_w, 0, pad_h), mode="reflect")
     return x, h, w
 
 
 def fuse_batch(model, image_ir, image_vis, device: torch.device, ufuser_call="named"):
-    """
-    参考 train_robust.py：使用 VIS 的 Y 通道 + IR 作为输入，输出融合后的 RGB 图像。
+    """Fuse one batch. Input is visible Y plus infrared; chroma is copied from visible.
 
-    兼容：可见光为灰度（1 通道）；IR/VI 分辨率略有差异；任意 H/W 通过 pad 到 8 的倍数避免解码与 skip 尺寸不一致。
-    ufuser_call=paper 时按 151334 的 (VIS_Y, IR) 调用，否则 (IR, VIS_Y)。
+    Grayscale visible images, small IR/VIS size mismatches, and sizes that are
+    not multiples of 8 are handled here. `ufuser_call="named"` calls
+    `model(IR, VIS_Y)` (paper tables). `ufuser_call="paper"` swaps the arguments.
     """
     image_vis = image_vis.to(device)
     image_ir = image_ir.to(device)
@@ -149,9 +149,7 @@ def fuse_batch(model, image_ir, image_vis, device: torch.device, ufuser_call="na
 
 
 def save_tensor_as_image(tensor: torch.Tensor, save_path: str):
-    """
-    将 [3,H,W] 的张量保存为 PNG 图像，范围 [0,1] -> [0,255]。
-    """
+    """Save a [3,H,W] tensor in [0, 1] as an 8-bit PNG."""
     tensor = tensor.detach().cpu().clamp(0, 1)
     np_img = tensor.numpy()
     np_img = (np_img * 255.0).round().astype(np.uint8)  # [3,H,W]
@@ -171,20 +169,29 @@ def main(args):
 
     os.makedirs(args.outdir, mode=0o777, exist_ok=True)
 
-    print('Start fusion on test set...')
+    loader = DataLoader(
+        Hinet_Dataset(transforms_=val_transform, data_path=args.data_path),
+        batch_size=1,
+        shuffle=False,
+        num_workers=2,
+        pin_memory=True,
+        drop_last=False,
+    )
+    total = len(loader)
+    if total == 0:
+        raise FileNotFoundError(f"No ir/vi pairs under {args.data_path}")
+    ir_files = loader.dataset.files1
+
+    print(f'Start fusion: {total} pairs from {args.data_path}')
     start_time = time.time()
 
-    # 这里复用 dataset.testloader（MSRS 测试集），与 train_robust.py 保持一致
-    total = len(testloader)
-    ir_files = getattr(testloader.dataset, "files1", None)
-
-    for idx, (image_ir, image_vis) in enumerate(testloader):
+    for idx, (image_ir, image_vis) in enumerate(loader):
         fused_rgb = fuse_batch(
             model, image_ir, image_vis, device, ufuser_call=args.ufuser_call
         )  # [1,3,H,W]
         fused_img = fused_rgb[0]  # [3,H,W]
 
-        # 使用 IR 路径的文件名保存（若可用），否则用索引命名
+        # Save under the infrared filename when the loader exposes it.
         if ir_files is not None and idx < len(ir_files):
             ir_path = ir_files[idx]
             basename = os.path.basename(ir_path)
@@ -206,17 +213,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--outdir",
-        default="./results/MSRS/ufuser/",
+        default="results/MSRS/ours",
         type=str,
-        nargs="?",
-        help="dir to write fused results; use a new folder per run",
+        help="Directory for fused images.",
+    )
+    parser.add_argument(
+        "--data-path",
+        default=TEST_PATH,
+        type=str,
+        help="Folder that contains ir/ and vi/ with matching filenames.",
     )
     parser.add_argument(
         "--checkpoint",
-        default="model/20260403-151334-0.670514-best-paper.pth",
+        default="model/ours-best.pth",
         type=str,
-        nargs="?",
-        help="checkpoint path",
+        help="Checkpoint path. Released weights are in model/.",
     )
     parser.add_argument(
         "--backbone",
@@ -224,14 +235,14 @@ if __name__ == "__main__":
         choices=["auto", "ufuser", "metafusion"],
         help="auto: infer from checkpoint keys",
     )
-    parser.add_argument("--gpu", type=str, default="3")
+    parser.add_argument("--gpu", type=str, default="0")
     parser.add_argument(
         "--ufuser-call",
         dest="ufuser_call",
         type=str,
         default="named",
         choices=["named", "paper"],
-        help="named: model(IR, VIS_Y). paper: model(VIS_Y, IR), required for 151334.",
+        help="named: model(IR, VIS_Y), used by the released weights. paper: model(VIS_Y, IR).",
     )
 
     args = parser.parse_args()

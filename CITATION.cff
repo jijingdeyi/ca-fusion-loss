@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the accompanying paper."
+title: "Rethinking Unsupervised Fusion Objectives: Mitigating Degradation Bias in Infrared-Visible Image Fusion"
+type: software
+authors:
+  - family-names: Yang
+    given-names: Kaixuan
+repository-code: "https://github.com/jijingdeyi/ca-fusion-loss"
+license: MIT
+year: 2026

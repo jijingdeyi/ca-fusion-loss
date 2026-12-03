@@ -1,18 +1,8 @@
-Place public IR–VIS datasets here, or set `IVIF_DATA_ROOT` in `.env` to an existing root.
-
-Expected layout:
+Place the MSRS training and test images here, or set `IVIF_DATA_ROOT` in `.env`.
 
 ```
-$IVIF_DATA_ROOT/
-  MSRS/
-    train/{ir,vi}/
-    test/{ir,vi}/
-    detection/{ir,vi}/          # 80-image YOLO subset
-  llvip_test/{ir,vi}/           # 40-pair eval split used in the paper
-  RoadScene/test/{ir,vi}/
-  FMB/test/{ir,vi}/
-  M3FD/M3FD_Fusion/{ir,vi}/
-  OpIVF/test/{ir,vi}/
+$IVIF_DATA_ROOT/MSRS/train/{ir,vi}/
+$IVIF_DATA_ROOT/MSRS/test/{ir,vi}/
 ```
 
-Do not commit the images. They are public datasets with their own licenses.
+Filenames in `ir/` and `vi/` must match. Do not commit the images.

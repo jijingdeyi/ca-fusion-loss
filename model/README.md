@@ -1,6 +1,11 @@
-Place trained weights in this folder.
+Released U-fuser weights. All use q = 0.90.
 
-The paper default (U-fuser, lambda_halo=1, lambda_washout=0.5, q=0.90) is released as `ours-best.pth`.
+| File | lambda_halo | lambda_washout |
+|---|---|---|
+| `base.pth` | 0 | 0 |
+| `halo-only.pth` | 1 | 0 |
+| `washout-only.pth` | 0 | 0.5 |
+| `ours-best.pth` | 1 | 0.5 |
 
 ```bash
 python test_robust.py --checkpoint model/ours-best.pth --data-path /path/to/MSRS/test --outdir results/MSRS/ours
